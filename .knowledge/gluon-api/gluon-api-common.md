@@ -19,17 +19,17 @@
 | 全局访存与原子 | `gl.load`、`gl.store`；`gl.atomic_add`、`gl.atomic_and`、`gl.atomic_cas`、`gl.atomic_max`、`gl.atomic_min`、`gl.atomic_or`、`gl.atomic_xchg`、`gl.atomic_xor` | `load`/`store` 对越界地址需传 `mask`（及 `other`）；全局原子支持 `sem`、`scope`、`mask` 参数 |
 | 共享内存分配与访问 | `gl.allocate_shared_memory`、`gl.SwizzledSharedLayout`、`gl.PaddedSharedLayout`、`gl.SharedLinearLayout`、`gl.bank_conflicts`；`smem.load`、`smem.store`、`smem.gather`、`smem.scatter`、`smem.atomic_scatter_{add,max,min,and,or,xor,xchg}`；`smem.index`、`smem.slice`、`smem.permute`、`smem.reshape` | `smem.index`/`slice`/`permute`/`reshape` 为零拷贝描述符视图；`gl.bank_conflicts(distr_ty, shared_ty)` 为编译期冲突数查询，不生成运行时指令 |
 | 归约、扫描、Gather | `gl.reduce`、`gl.sum`、`gl.max`、`gl.min`、`gl.reduce_or`、`gl.xor_sum`、`gl.associative_scan`、`gl.histogram`、`gl.gather` | 编译器按目标和布局生成 `gl.sum` 等归约的通信，跨执行组时可能使用共享内存与屏障。`gl.gather` 在分布式张量内按索引取值，`smem.gather` 从共享内存描述符按索引取值 |
-| 通用计算、同步与扩展 | `gl.dot_fma`、`gl.map_elementwise`、`gl.barrier(cluster=False)`、`gl.warp_specialize`、`gl.inline_asm_elementwise`、`gl.extra.libdevice`、`gl.device_assert`、`gl.device_print`、`gl.expect_zero` | `gl.dot_fma(a, b, acc)` 是不依赖专用矩阵指令的通用 FMA 矩阵乘（`acc` 用 `BlockedLayout`，乘数用 `DotOperandLayout`）；`gl.extra.libdevice` 含 198 个底层数学/转换函数，可用 `.venv/bin/gk api list triton.language.extra.libdevice` 查询 |
+| 通用计算、同步与扩展 | `gl.dot_fma`、`gl.map_elementwise`、`gl.barrier(cluster=False)`、`gl.warp_specialize`、`gl.inline_asm_elementwise`、`gl.extra.libdevice`、`gl.device_assert`、`gl.device_print`、`gl.expect_zero` | `gl.dot_fma(a, b, acc)` 是通用 FMA 矩阵乘（`acc` 用 `BlockedLayout`，乘数用 `DotOperandLayout`）。同步入口、设备数学函数及其绑定依编译器分支而定，参见下文 |
 
 ## 通用与平台边界
 
 - **顶层导出中的平台专用布局**：`gl.NVMMADistributedLayout` 和 `gl.NVMMASharedLayout` 虽从 `gl` 顶层导出，但语义属于 **NVIDIA 专用扩展**（见 [NVIDIA 专用扩展](nvidia/nvidia.md)）。非 NVIDIA 或通用路径应使用 `BlockedLayout`、`SwizzledSharedLayout`、`PaddedSharedLayout`、`SharedLinearLayout` 或 `DistributedLinearLayout`（以及 `AutoLayout` / `CoalescedLayout`）。
 - **通用名下的能力门槛与后端绑定**：
-  - `gl.barrier(cluster=True)` 与布局中的 `cga_layout` / `block_bases` 依赖目标硬件的跨 CTA cluster 能力；
+  - 上游 Triton 3.8.0 用 `gl.barrier(cluster=False)` 做 CTA 内同步。MetaX 环境先核对实际导出的同步入口，参见 [C600 的版本差异](metax/metax-c600.md#复导出兼容别名与设备数学库)。`gl.barrier(cluster=True)` 与布局中的 `cga_layout` / `block_bases` 依赖目标的跨 CTA cluster 能力。
   - `gl.warp_specialize(functions_and_args, worker_num_warps, worker_num_regs=None)` 中的 `worker_num_regs` 动态寄存器重分配依赖后端支持；
   - `gl.load`/`gl.store` 的 `cache_modifier`/`eviction_policy`、FP8/FP4 数据类型、特殊舍入模式与原子语义范围取决于具体后端；
   - `gl.inline_asm_elementwise(asm, constraints, ...)` 中的内联汇编体与寄存器约束直接绑定目标指令集（如 PTX）；
-  - `gl.extra.libdevice` 同时包含通用数学入口和后端特定绑定（如在 NVIDIA 后端对应 CUDA libdevice）。
+  - `gl.extra.libdevice` 包含后端绑定的数学函数。可用 `gk api list triton.language.extra.libdevice` 查询当前环境的入口，再按目标核对链接与数值行为。CUDA libdevice 和 MACA 设备库的支持范围以各自平台页为准。
 
 ## 换目标时验证访存与归约
 
@@ -37,7 +37,7 @@
 2. **核对编译结果。** 每轮只调整一个缓存参数或布局变量。先从当前安装版本查参数语义，再从目标编译产物确认生效。访存查生成的读写宽度和缓存控制，归约查跨执行组的通信与同步，并同时记录寄存器、spill 和共享内存。前端能接受参数只说明该参数能进入编译流程，最终行为以目标产物为准。
 3. **独立判断性能收益。** 用同一设备、输入和计时口径复测延迟及波动。减少指令、降低寄存器或消除同步可以解释编译结果，是否留用由校验和实测性能决定。跨设备记录各自的参考基线、设备架构和编译器版本。
 
-后端接入后可用 `gk check`、`gk baseline`、`gk bench` 和 `gk dump-info` 完成闭环。当前 CLI 入口使用 `NvidiaBackend`，接入其他平台时需提供该平台的校验运行、计时和产物导出路径。[CLI 后端入口](../../src/gluonkit/cli.py) · [NVIDIA 缓存提示与 sm86 实测](nvidia/nvidia.md#全局访存缓存提示与-sm86-softmax-实测)
+GluonKit 注册了 `nvidia` 和 `metax` 两个工具适配器，默认使用 `nvidia`。切换目标时，先核对实际 Triton 编译目标，再按环境说明选择适配器。用 `gk check` 验证目标算子。计时、编译产物和资源摘要的适用范围见 CLI 契约。`gk api` 直接查询当前 Python 环境的 Gluon 导出。[环境配置](../../README.md#11-配置环境) · [CLI 契约](../../AGENTS.md#cli-命令与输出契约) · [NVIDIA 缓存提示与 sm86 实测](nvidia/nvidia.md#全局访存缓存提示与-sm86-softmax-实测) · [MetaX C600 平台说明](metax/metax-c600.md)
 
 ## 构造 tile 和处理边界
 
@@ -52,6 +52,8 @@
 `gl.allocate_shared_memory(element_ty, shape, layout, value=None)` 分配有布局的共享存储。使用 `[NUM_STAGES, BM, BK]` 组织流水线时，给单个 `[BM, BK]` tile 指定二维共享布局。通用 swizzle 可用 `SwizzledSharedLayout(vec, per_phase, max_phase, order, cga_layout=[])` 表达；需要显式填充或线性偏移映射时可用 `PaddedSharedLayout` 或 `SharedLinearLayout`。
 
 `tile = smem.index(stage)` 沿首维选取 stage，支持运行时标量 `int32`，所得描述符形状为 `smem.shape[1:]` 并沿用原布局。`smem.slice(start, length, dim=0)` 在指定维取子区间并保留维数，三个参数均为编译期整数；此外还支持 `.permute(...)` 与 `.reshape(...)` 零拷贝视图。`tile.store(value)` 把分布式张量写入共享内存，`tile.load(layout)` 以指定寄存器布局读出；需要按索引读写或原子更新时使用 `.gather(indices, axis)`、`.scatter(values, indices, axis)` 与 `.atomic_scatter_*`。
+
+`gl.bank_conflicts` 是编译期查询。GluonKit 的 `gk bank-conflicts` 用独立的离线模块调用它，当前 MX 适配器沿用 NVIDIA 模型。C600 的地址与事务分析方法见 [C600 Bank 分析](metax/metax-c600-fp16-gemm.md#gemm-a-tile-的-bank-conflict)。
 
 ## 逐行求和示例
 
@@ -87,4 +89,6 @@ def row_sum(x):
 
 这里每行只有一个 program 写结果，线程间通信由 `gl.sum` 的 lowering 处理。本例已在 sm86 上通过 `gk check`，与 `x.float().sum(dim=1)` 对照，覆盖 5 行、列数分别为 1、127、128、129、256 的 FP16 输入。
 
-需要矩阵单元或显式异步搬运时，可按架构查找对应入口。[NVIDIA 专用扩展](nvidia/nvidia.md) · [返回 Gluon API 知识库](../../AGENTS.md#gluon-api-知识库)
+**MetaX C600 待实机验证。** 确认 Triton 报告的 Wave 宽度后，用相同 FP16 输入类型和 FP32 参考复测上述列宽，并检查 63、64、65 列在 Wave64 边界处的表现。记录编译目标、通过用例和最大误差。
+
+需要矩阵单元或显式异步搬运时，可按架构查找对应入口。[NVIDIA 专用扩展](nvidia/nvidia.md) · [MetaX C600 专用扩展](metax/metax-c600.md) · [返回 Gluon API 知识库](../../AGENTS.md#gluon-api-知识库)
